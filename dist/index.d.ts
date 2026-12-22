@@ -37,8 +37,10 @@ interface RecipeLangPack {
     slots?: Record<string, RecipeSlotI18n>;
     groups?: Record<string, string>;
 }
+/** Why the core stops an instance (optional: older cores pass nothing). */
+type StopReason = "restart" | "disable" | "delete" | "shutdown";
 interface RecipeInstanceHandle {
-    stop(): void;
+    stop(reason?: StopReason): void;
 }
 interface RecipeDefinition {
     id: string;

@@ -2,7 +2,7 @@
   "id": "auto-watering",
   "type": "recipe",
   "name": "Auto Watering",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Scheduled irrigation with configurable time slots, per-valve durations, and rain-aware skip logic",
   "icon": "Droplets",
   "repo": "mchacher/sowel-recipe-auto-watering",
