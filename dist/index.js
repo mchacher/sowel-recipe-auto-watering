@@ -223,6 +223,13 @@ export function createRecipe() {
             // Timers
             const triggerTimers = new Map();
             let completionTimer = null;
+            let closeAttempts = 0;
+            /** Set by stop(); the async work in flight must not write state or start anything after it. */
+            let stopped = false;
+            /** stop("disable"|"delete"): nobody will close the valves later, and ctx.state may be gone. */
+            let finalClose = false;
+            const MAX_CLOSE_ATTEMPTS = 10;
+            const CLOSE_RETRY_MS = 60_000;
             // ── Helpers ──
             function valveName(id) {
                 return ctx.equipmentManager.getById(id)?.name ?? id.slice(0, 8);
@@ -248,7 +255,11 @@ export function createRecipe() {
             async function openValve(vId, durMin) {
                 const name = valveName(vId);
                 try {
-                    await ctx.dispatchOrder(vId, "state", { state: "ON" });
+                    const res = await ctx.dispatchOrder(vId, "state", { state: "ON" });
+                    if (res && res.success === false) {
+                        ctx.log(`Erreur ouverture ${name}: ${res.error ?? "ordre refusé"}`, "error");
+                        return false;
+                    }
                 }
                 catch (err) {
                     const msg = err instanceof Error ? err.message : String(err);
@@ -268,14 +279,22 @@ export function createRecipe() {
                 ctx.log(`${name} ouverte pour ${durMin} min`);
                 return true;
             }
+            /** True when the OFF order was accepted. dispatchOrder also RESOLVES
+             *  `{ success: false }` (e.g. a box that refused), which is a failure. */
             async function closeValve(vId) {
                 const name = valveName(vId);
                 try {
-                    await ctx.dispatchOrder(vId, "state", { state: "OFF" });
+                    const res = await ctx.dispatchOrder(vId, "state", { state: "OFF" });
+                    if (res && res.success === false) {
+                        ctx.log(`Erreur fermeture ${name}: ${res.error ?? "ordre refusé"}`, "error");
+                        return false;
+                    }
+                    return true;
                 }
                 catch (err) {
                     const msg = err instanceof Error ? err.message : String(err);
                     ctx.log(`Erreur fermeture ${name}: ${msg}`, "error");
+                    return false;
                 }
             }
             function armCompletion(ms, slotTime) {
@@ -287,8 +306,34 @@ export function createRecipe() {
             }
             async function finishWatering(slotTime) {
                 completionTimer = null;
-                for (const vId of valveIds)
-                    await closeValve(vId);
+                const failed = [];
+                for (const vId of valveIds) {
+                    if (!(await closeValve(vId)))
+                        failed.push(valveName(vId));
+                }
+                if (failed.length > 0) {
+                    // A valve that did not close is not "finished": keep the watering
+                    // state (a restart will close again) and retry until it does.
+                    // Restarted meanwhile: the next instance resumes from the state and closes again.
+                    if (stopped && !finalClose)
+                        return;
+                    // Bounded only once the recipe is gone: nothing else would end it.
+                    if (!finalClose || ++closeAttempts < MAX_CLOSE_ATTEMPTS) {
+                        ctx.log(`Fermeture impossible (${failed.join(", ")}) — nouvel essai dans ${CLOSE_RETRY_MS / 1000} s`, "warn");
+                        completionTimer = setTimeout(() => {
+                            void finishWatering(slotTime);
+                        }, CLOSE_RETRY_MS);
+                        return;
+                    }
+                    ctx.log(`ATTENTION : ${failed.join(", ")} toujours ouverte(s) après ${MAX_CLOSE_ATTEMPTS} essais de fermeture — à fermer à la main`, "error");
+                    return;
+                }
+                if (finalClose) {
+                    ctx.log("Vannes fermées (arrêt de la recette)");
+                    return;
+                }
+                if (stopped)
+                    return;
                 ctx.state.set("status", "idle");
                 ctx.state.set("currentSlot", null);
                 ctx.state.delete("wateringUntil");
@@ -303,7 +348,7 @@ export function createRecipe() {
              * restarted (avoids surprise over-watering).
              */
             function resumeIfWatering() {
-                if (ctx.state.get("status") !== "watering")
+                if (ctx.state.get("wateringUntil") == null)
                     return;
                 const untilRaw = ctx.state.get("wateringUntil");
                 const slotTime = String(ctx.state.get("currentSlot") ?? "");
@@ -314,12 +359,8 @@ export function createRecipe() {
                     ctx.log(`Reprise arrosage ${slotTime} — fermeture dans ${Math.ceil(remaining / 60000)} min`);
                 }
                 else {
-                    ctx.state.set("status", "idle");
-                    ctx.state.set("currentSlot", null);
-                    ctx.state.delete("wateringUntil");
                     ctx.log("Reprise après échéance — fermeture des vannes par sécurité");
-                    for (const vId of valveIds)
-                        void closeValve(vId);
+                    void finishWatering(slotTime);
                 }
             }
             // ── Rain check ──
@@ -378,7 +419,11 @@ export function createRecipe() {
                     updateNextSlot();
                     return;
                 }
-                // Open all valves
+                // Open all valves. A close still pending from an earlier slot would cut this one.
+                if (completionTimer) {
+                    clearTimeout(completionTimer);
+                    completionTimer = null;
+                }
                 const durMs = durMin * 60 * 1000;
                 ctx.state.set("status", "watering");
                 ctx.state.set("currentSlot", slot.time);
@@ -386,8 +431,17 @@ export function createRecipe() {
                 ctx.state.set("wateringUntil", new Date(Date.now() + durMs).toISOString());
                 const summary = [];
                 for (const vId of valveIds) {
+                    if (stopped)
+                        break;
                     if (await openValve(vId, durMin))
                         summary.push(`${valveName(vId)} ${durMin}min`);
+                }
+                if (stopped) {
+                    // Disabled while opening: a valve whose opening landed after stop() is closed here.
+                    // Restarted: the persisted state lets the next instance close at the deadline.
+                    if (finalClose && !completionTimer)
+                        void finishWatering(slot.time);
+                    return;
                 }
                 ctx.log(`Arrosage créneau ${slot.time} — ${summary.join(", ")}`);
                 // Reliable close after the duration (works with or without hardware on_time)
@@ -417,7 +471,7 @@ export function createRecipe() {
             // ── Initialize ──
             // Resume an in-progress watering across a restart BEFORE resetting state.
             resumeIfWatering();
-            if (ctx.state.get("status") !== "watering") {
+            if (ctx.state.get("wateringUntil") == null) {
                 ctx.state.set("status", "idle");
                 ctx.state.set("currentSlot", null);
             }
@@ -427,7 +481,8 @@ export function createRecipe() {
             const slotTimes = timeSlots.map((s) => s.time).join(", ");
             ctx.log(`Recette démarrée — ${timeSlots.length} créneau(x), ${valveIds.length} vanne(s) [${slotTimes}]`);
             return {
-                stop() {
+                stop(reason) {
+                    stopped = true;
                     for (const timer of triggerTimers.values())
                         clearTimeout(timer);
                     triggerTimers.clear();
@@ -435,9 +490,23 @@ export function createRecipe() {
                         clearTimeout(completionTimer);
                         completionTimer = null;
                     }
-                    // Intentionally do NOT reset status/currentSlot/wateringUntil here:
-                    // that persisted state lets createInstance() resume an in-progress
-                    // watering after a plugin reload.
+                    if (reason === "disable" || reason === "delete") {
+                        finalClose = true;
+                        if (ctx.state.get("wateringUntil") != null) {
+                            // Nobody will close the valves this recipe opened: do it now, with
+                            // the same bounded retry, and without touching ctx.state afterwards.
+                            const slotTime = String(ctx.state.get("currentSlot") ?? "");
+                            ctx.state.set("status", "idle");
+                            ctx.state.set("currentSlot", null);
+                            ctx.state.delete("wateringUntil");
+                            void finishWatering(slotTime);
+                            ctx.log("Recette arrêtée — fermeture des vannes");
+                            return;
+                        }
+                    }
+                    // Otherwise (restart, shutdown, older core) do NOT reset
+                    // status/currentSlot/wateringUntil: that persisted state lets
+                    // createInstance() resume an in-progress watering.
                     ctx.log("Recette arrêtée");
                 },
             };

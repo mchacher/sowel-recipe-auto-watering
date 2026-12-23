@@ -11,7 +11,7 @@ interface OrderCall {
   value: unknown;
 }
 
-function makeCtx(opts: { rejectOnTime?: boolean } = {}) {
+function makeCtx(opts: { rejectOnTime?: boolean; refuseOff?: { value: boolean } } = {}) {
   const store = new Map<string, unknown>();
   const orders: OrderCall[] = [];
 
@@ -27,6 +27,9 @@ function makeCtx(opts: { rejectOnTime?: boolean } = {}) {
       // Simulate a Tuya valve that rejects a payload containing `on_time`.
       if (opts.rejectOnTime && value && typeof value === "object" && "on_time" in (value as object)) {
         throw new Error("No converter available for 'on_time'");
+      }
+      if (opts.refuseOff?.value && (value as { state?: string })?.state === "OFF") {
+        return { success: false, error: "box unreachable" };
       }
       return { success: true };
     },
@@ -149,6 +152,199 @@ describe("auto-watering resume after restart", () => {
 
     expect(h.orders.some((o) => (o.value as { state?: string }).state === "OFF")).toBe(true);
     expect(h.getState("status")).toBe("idle");
+  });
+});
+
+describe("auto-watering stop reasons and failed closes", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-07-08T14:44:00"));
+  });
+  afterEach(() => vi.useRealTimers());
+  const offs = (h: ReturnType<typeof makeCtx>) =>
+    h.orders.filter((o) => (o.value as { state?: string }).state === "OFF").length;
+
+  for (const reason of ["disable", "delete"] as const) {
+    it(`stop("${reason}") mid-watering closes the valves and clears the state`, async () => {
+      const h = makeCtx();
+      const inst = createRecipe().createInstance({ ...baseParams }, h.ctx);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(h.getState("status")).toBe("watering");
+      inst.stop(reason);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(offs(h)).toBe(1);
+      expect(h.getState("status")).toBe("idle");
+      expect(h.getState("wateringUntil")).toBe(null);
+    });
+  }
+
+  for (const reason of ["restart", "shutdown", undefined] as const) {
+    it(`stop(${reason}) keeps the watering state for the next start`, async () => {
+      const h = makeCtx();
+      const inst = createRecipe().createInstance({ ...baseParams }, h.ctx);
+      await vi.advanceTimersByTimeAsync(60_000);
+      inst.stop(reason);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(offs(h)).toBe(0);
+      expect(h.getState("status")).toBe("watering");
+    });
+  }
+
+  it("a refused close ({success:false}) keeps the state and retries every 60 s", async () => {
+    const refuseOff = { value: true };
+    const h = makeCtx({ refuseOff });
+    const inst = createRecipe().createInstance({ ...baseParams }, h.ctx);
+    await vi.advanceTimersByTimeAsync(60_000); // opens
+    await vi.advanceTimersByTimeAsync(2 * 60_000); // 2 min duration: first close
+    expect(offs(h)).toBe(1);
+    expect(h.getState("status")).toBe("watering");
+
+    refuseOff.value = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(offs(h)).toBe(2);
+    expect(h.getState("status")).toBe("idle");
+    inst.stop();
+  });
+
+  it("keeps trying to close for as long as it is running", async () => {
+    const refuseOff = { value: true };
+    const h = makeCtx({ refuseOff });
+    const inst = createRecipe().createInstance({ ...baseParams }, h.ctx);
+    await vi.advanceTimersByTimeAsync(60_000 + 2 * 60_000 + 20 * 60_000);
+    expect(offs(h)).toBeGreaterThan(10);
+    expect(h.getState("status")).toBe("watering");
+    refuseOff.value = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.getState("status")).toBe("idle");
+    inst.stop();
+  });
+
+  it("gives up after 10 tries once disabled, with an error log", async () => {
+    const h = makeCtx({ refuseOff: { value: true } });
+    const logs: string[] = [];
+    (h.ctx as unknown as { log: (m: string, l?: string) => void }).log = (m, l) => {
+      if (l === "error") logs.push(m);
+    };
+    const inst = createRecipe().createInstance({ ...baseParams }, h.ctx);
+    await vi.advanceTimersByTimeAsync(60_000 + 30_000); // watering
+    inst.stop("disable");
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    expect(offs(h)).toBe(10);
+    expect(logs.some((l) => l.includes("ATTENTION"))).toBe(true);
+  });
+
+  it("an opening refused with {success:false} is not logged as opened", async () => {
+    const h = makeCtx();
+    const logs: string[] = [];
+    (h.ctx as unknown as { log: (m: string) => void }).log = (m) => logs.push(m);
+    const orig = h.ctx.dispatchOrder;
+    (h.ctx as unknown as { dispatchOrder: unknown }).dispatchOrder = async (...a: Parameters<typeof orig>) => {
+      await orig(...a);
+      return { success: false, error: "no" };
+    };
+    const inst = createRecipe().createInstance({ ...baseParams }, h.ctx);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(logs.some((l) => l.includes("ouverte pour"))).toBe(false);
+    inst.stop();
+  });
+
+  it("stop(disable) retries a refused close without touching the state, and says closed only on success", async () => {
+    const refuseOff = { value: true };
+    const h = makeCtx({ refuseOff });
+    const logs: string[] = [];
+    (h.ctx as unknown as { log: (m: string) => void }).log = (m) => logs.push(m);
+    const inst = createRecipe().createInstance({ ...baseParams }, h.ctx);
+    await vi.advanceTimersByTimeAsync(60_000);
+    inst.stop("delete");
+    // After a delete the row is gone: any write throws.
+    (h.ctx.state as { set: unknown }).set = () => {
+      throw new Error("row gone");
+    };
+    (h.ctx.state as { delete: unknown }).delete = () => {
+      throw new Error("row gone");
+    };
+    await vi.advanceTimersByTimeAsync(0);
+    expect(offs(h)).toBe(1);
+    expect(logs.some((l) => l.includes("fermées"))).toBe(false);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(offs(h)).toBe(2);
+    refuseOff.value = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(offs(h)).toBe(3);
+    expect(logs.some((l) => l.includes("fermées"))).toBe(true);
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(offs(h)).toBe(3);
+  });
+
+  it("stop(disable) while a valve is still opening closes it once it lands, and writes nothing", async () => {
+    const h = makeCtx({});
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const orig = h.ctx.dispatchOrder;
+    (h.ctx as unknown as { dispatchOrder: unknown }).dispatchOrder = async (...a: Parameters<typeof orig>) => {
+      if ((a[2] as { state?: string }).state === "ON") await gate;
+      return orig(...a);
+    };
+    const inst = createRecipe().createInstance({ ...baseParams, valves: ["v1", "v2"] }, h.ctx);
+    await vi.advanceTimersByTimeAsync(60_000); // slot fires, v1 is opening
+    inst.stop("delete");
+    (h.ctx.state as { set: unknown }).set = () => {
+      throw new Error("row gone");
+    };
+    (h.ctx.state as { delete: unknown }).delete = () => {
+      throw new Error("row gone");
+    };
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.orders.filter((o) => o.vId === "v2" && (o.value as { state?: string }).state === "ON")).toHaveLength(0);
+    expect(h.orders.filter((o) => o.vId === "v1" && (o.value as { state?: string }).state === "OFF").length).toBeGreaterThan(1);
+    await vi.advanceTimersByTimeAsync(3 * 60_000); // vitest fails the run on an unhandled rejection
+  });
+
+  it("stop(restart) while opening stops opening more valves but keeps the state to resume", async () => {
+    const h = makeCtx({});
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const orig = h.ctx.dispatchOrder;
+    (h.ctx as unknown as { dispatchOrder: unknown }).dispatchOrder = async (...a: Parameters<typeof orig>) => {
+      if ((a[2] as { state?: string }).state === "ON") await gate;
+      return orig(...a);
+    };
+    const inst = createRecipe().createInstance({ ...baseParams, valves: ["v1", "v2"] }, h.ctx);
+    await vi.advanceTimersByTimeAsync(60_000);
+    inst.stop("restart");
+    release();
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(h.orders.filter((o) => o.vId === "v2")).toHaveLength(0);
+    expect(offs(h)).toBe(0); // no completion armed by the stopped instance
+    expect(h.getState("status")).toBe("watering");
+    // The next instance closes at the deadline (already passed).
+    const inst2 = createRecipe().createInstance({ ...baseParams, valves: ["v1", "v2"] }, h.ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(offs(h)).toBe(2);
+    inst2.stop();
+  });
+
+  it("stop(disable) closes a watering whose status was overwritten by a skipped slot (wateringUntil decides)", async () => {
+    const h = makeCtx();
+    const inst = createRecipe().createInstance({ ...baseParams }, h.ctx);
+    await vi.advanceTimersByTimeAsync(60_000);
+    h.store.set("status", "skipped"); // a second slot skipped for rain
+    inst.stop("disable");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(offs(h)).toBe(1);
+  });
+
+  it("a restart resumes a watering whose status was overwritten by a skipped slot", async () => {
+    const h = makeCtx();
+    const inst = createRecipe().createInstance({ ...baseParams }, h.ctx);
+    await vi.advanceTimersByTimeAsync(60_000);
+    h.store.set("status", "skipped");
+    inst.stop("restart");
+    const inst2 = createRecipe().createInstance({ ...baseParams }, h.ctx);
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(offs(h)).toBe(1);
+    inst2.stop();
   });
 });
 
