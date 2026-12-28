@@ -406,8 +406,9 @@ export function createRecipe(): RecipeDefinition {
        */
       async function openValve(vId: string, durMin: number): Promise<boolean> {
         const name = valveName(vId);
+        const timed = isStateKey(vId);
         try {
-          const res = await ctx.dispatchOrder(vId, "state", { state: "ON" });
+          const res = await ctx.dispatchOrder(vId, "state", timed ? { state: "ON" } : "ON");
           if (res && res.success === false) {
             ctx.log(`Erreur ouverture ${name}: ${res.error ?? "ordre refusé"}`, "error");
             return false;
@@ -417,17 +418,31 @@ export function createRecipe(): RecipeDefinition {
           ctx.log(`Erreur ouverture ${name}: ${msg}`, "error");
           return false;
         }
-        try {
-          await ctx.dispatchOrder(vId, "state", {
-            state: "ON",
-            on_time: durMin * 60,
-          });
-        } catch {
-          // Device without on_time support (or transient): the software
-          // off-timer is the fallback close. The valve is already open.
+        if (timed) {
+          try {
+            await ctx.dispatchOrder(vId, "state", {
+              state: "ON",
+              on_time: durMin * 60,
+            });
+          } catch {
+            // Device without on_time support (or transient): the software
+            // off-timer is the fallback close. The valve is already open.
+          }
         }
         ctx.log(`${name} ouverte pour ${durMin} min`);
         return true;
+      }
+
+      /**
+       * Whether the valve's order is named `state` on its device, as in Zigbee2MQTT.
+       * Sowel refuses `{ state: … }` for any other key (Tasmota `power1`, Legrand
+       * `on`, LoRa `R1`): those get the plain value, and no hardware auto-off.
+       */
+      function isStateKey(vId: string): boolean {
+        const key = ctx.equipmentManager
+          .getByIdWithDetails(vId)
+          ?.orderBindings.find((o) => o.alias === "state")?.key;
+        return key === undefined || key === "state";
       }
 
       /** True when the OFF order was accepted. dispatchOrder also RESOLVES
@@ -435,7 +450,7 @@ export function createRecipe(): RecipeDefinition {
       async function closeValve(vId: string): Promise<boolean> {
         const name = valveName(vId);
         try {
-          const res = await ctx.dispatchOrder(vId, "state", { state: "OFF" });
+          const res = await ctx.dispatchOrder(vId, "state", isStateKey(vId) ? { state: "OFF" } : "OFF");
           if (res && res.success === false) {
             ctx.log(`Erreur fermeture ${name}: ${res.error ?? "ordre refusé"}`, "error");
             return false;
