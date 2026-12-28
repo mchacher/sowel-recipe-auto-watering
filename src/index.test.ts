@@ -11,7 +11,7 @@ interface OrderCall {
   value: unknown;
 }
 
-function makeCtx(opts: { rejectOnTime?: boolean; refuseOff?: { value: boolean } } = {}) {
+function makeCtx(opts: { rejectOnTime?: boolean; refuseOff?: { value: boolean }; key?: string } = {}) {
   const store = new Map<string, unknown>();
   const orders: OrderCall[] = [];
 
@@ -19,11 +19,16 @@ function makeCtx(opts: { rejectOnTime?: boolean; refuseOff?: { value: boolean } 
     eventBus: { onType: () => () => {} },
     equipmentManager: {
       getById: (id: string) => ({ id, name: `Vanne ${id}`, type: "water_valve" }),
-      getByIdWithDetails: () => null,
+      getByIdWithDetails: (id: string) =>
+        opts.key ? { id, orderBindings: [{ alias: "state", key: opts.key }] } : null,
       getAllWithDetails: () => [],
     },
     dispatchOrder: async (vId: string, alias: string, value: unknown) => {
       orders.push({ vId, alias, value });
+      // Sowel refuses an object that does not carry the order's own key.
+      if (opts.key && value && typeof value === "object" && !(opts.key in (value as object))) {
+        throw new Error(`Invalid value for order '${opts.key}'`);
+      }
       // Simulate a Tuya valve that rejects a payload containing `on_time`.
       if (opts.rejectOnTime && value && typeof value === "object" && "on_time" in (value as object)) {
         throw new Error("No converter available for 'on_time'");
@@ -96,6 +101,19 @@ describe("auto-watering valve control", () => {
     expect(closes.length).toBe(1);
     expect(closes[0].value).toEqual({ state: "OFF" });
     expect(h.getState("status")).toBe("idle");
+
+    inst.stop();
+  });
+
+  it.each(["power1", "on", "R1"])("waters with a valve whose order key is %s", async (key) => {
+    const h = makeCtx({ key });
+    const inst = createRecipe().createInstance({ ...baseParams }, h.ctx);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.getState("status")).toBe("watering");
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(h.getState("status")).toBe("idle");
+    expect(h.orders.map((o) => o.value)).toEqual(["ON", "OFF"]);
 
     inst.stop();
   });
